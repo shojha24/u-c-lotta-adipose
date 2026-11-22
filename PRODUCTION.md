@@ -314,11 +314,127 @@ CRON_TZ=America/Los_Angeles
 
 ## Step 4: Optional CloudFront Edge Caching
 
-Because the API already sets `Cache-Control: public, max-age=<seconds_until_midnight_PT>` on menu/hall/item/truck/gym routes and `max-age=60` on `/activity`:
+### How CloudFront Amortizes Cost
 
-1. Create a CloudFront distribution with your API Gateway invoke URL as the origin (origin path `/prod`).
-2. Create a **custom cache policy** that forwards query strings (`All`, or whitelist `date`, `meal`, `day`, `open`, `q`, `dietary`, `allergen`, `items`) and honors origin `Cache-Control` headers. *(Do not use the managed `CachingOptimized` policy as-is, since it excludes query strings from the cache key.)*
-3. This serves repeated requests from CloudFront's edge cache without invoking Lambda or S3 at all.
+`S3Service` already eliminates per-request S3 reads on warm Lambdas, but without a CDN every client request still hits **API Gateway** and **Lambda** (and Lambda cold starts or concurrent scale-outs still trigger S3 `GetObject` calls).
+
+Placing **Amazon CloudFront** in front of API Gateway amortizes a single origin request across all users:
+- **Daily endpoints** (`/halls`, `/items`, `/search`, `/trucks`, `/gyms`, `/nutrition/calculate`) emit `Cache-Control: public, max-age=<seconds_until_midnight_PT>`. The first request of the day for a given path + query string invokes API Gateway → Lambda (→ S3 only on cold start) once; all subsequent requests at that edge location are served directly from CloudFront with **0 API Gateway, 0 Lambda, and 0 S3 calls**.
+- **Live endpoints** (`/activity`, `/activity/{location_id}`) emit `Cache-Control: public, max-age=60`, collapsing bursts of concurrent student traffic into at most 1 origin invocation per minute per edge POP.
+- **Cost:** CloudFront's Always Free tier includes **1 TB/month** of data transfer out, **10,000,000 HTTP/HTTPS requests/month**, and **1,000 invalidation paths/month**—making edge caching **$0/month** at campus/side-project scale (compared to ~$14.60/month minimum for API Gateway's dedicated 0.5 GB stage cache). Even beyond the free tier, US edge requests (~$0.01 per 10,000 HTTPS requests) are cheaper than paying API Gateway REST API + Lambda per request.
+
+### 1. Create a Custom Cache Policy (Preserving Query Strings)
+
+Do **not** use the managed `CachingOptimized` policy as-is—it strips query strings from the cache key, which would break endpoints using `?day=`, `?date=`, `?meal=`, `?open=`, `?q=`, `?dietary=`, `?allergen=`, or `?items=`.
+
+Create a custom policy that includes all query strings and honors the API's `Cache-Control` headers:
+
+```bash
+cat << 'EOF' > /tmp/cf-cache-policy.json
+{
+  "Name": "ucla-dining-api-cache-policy",
+  "Comment": "Honor origin Cache-Control and include query strings for UCLA Dining API",
+  "DefaultTTL": 60,
+  "MaxTTL": 86400,
+  "MinTTL": 0,
+  "ParametersInCacheKeyAndForwardedToOrigin": {
+    "EnableAcceptEncodingGzip": true,
+    "EnableAcceptEncodingBrotli": true,
+    "HeadersConfig": { "HeaderBehavior": "none" },
+    "CookiesConfig": { "CookieBehavior": "none" },
+    "QueryStringsConfig": { "QueryStringBehavior": "all" }
+  }
+}
+EOF
+
+export CACHE_POLICY_ID=$(aws cloudfront create-cache-policy \
+  --cache-policy-config file:///tmp/cf-cache-policy.json \
+  --query 'CachePolicy.Id' \
+  --output text)
+echo "Cache Policy ID: $CACHE_POLICY_ID"
+```
+
+### 2. Create the CloudFront Distribution
+
+Point the distribution at your API Gateway invoke host with `/prod` (or `$STAGE`) as the `OriginPath`:
+
+```bash
+export API_DOMAIN="${REST_API_ID}.execute-api.${AWS_REGION}.amazonaws.com"
+
+cat << EOF > /tmp/cf-dist-config.json
+{
+  "CallerReference": "ucla-dining-api-$(date +%s)",
+  "Comment": "UCLA Dining API edge cache",
+  "Enabled": true,
+  "PriceClass": "PriceClass_100",
+  "Origins": {
+    "Quantity": 1,
+    "Items": [
+      {
+        "Id": "ucla-dining-apigw",
+        "DomainName": "${API_DOMAIN}",
+        "OriginPath": "/${STAGE}",
+        "CustomOriginConfig": {
+          "HTTPPort": 80,
+          "HTTPSPort": 443,
+          "OriginProtocolPolicy": "https-only",
+          "OriginSslProtocols": {
+            "Quantity": 1,
+            "Items": ["TLSv1.2"]
+          }
+        }
+      }
+    ]
+  },
+  "DefaultCacheBehavior": {
+    "TargetOriginId": "ucla-dining-apigw",
+    "ViewerProtocolPolicy": "redirect-to-https",
+    "Compress": true,
+    "CachePolicyId": "${CACHE_POLICY_ID}",
+    "AllowedMethods": {
+      "Quantity": 3,
+      "Items": ["GET", "HEAD", "OPTIONS"],
+      "CachedMethods": {
+        "Quantity": 2,
+        "Items": ["GET", "HEAD"]
+      }
+    }
+  }
+}
+EOF
+
+aws cloudfront create-distribution \
+  --distribution-config file:///tmp/cf-dist-config.json \
+  --query 'Distribution.{Id:Id,DomainName:DomainName,Status:Status}'
+```
+
+Save the returned `Id` and `DomainName` and wait for deployment (`Status: Deployed`, typically 3–5 minutes):
+
+```bash
+export CF_DIST_ID="<distribution-id>"
+export CF_DOMAIN="<id>.cloudfront.net"
+export API_BASE_URL="https://$CF_DOMAIN"
+
+aws cloudfront wait distribution-deployed --id "$CF_DIST_ID" && echo "Deployed!"
+```
+
+### 3. Verify Edge Cache Hits
+
+Hit the same `GET` endpoint twice (avoid `curl -I`, which sends `HEAD` and triggers `405` on `@app.get` routes) and confirm `x-cache` flips from `Miss from cloudfront` to `Hit from cloudfront`:
+
+```bash
+curl -sD - -o /dev/null "https://$CF_DOMAIN/halls/b-plate/hours?day=wed" | grep -iE 'HTTP/|x-cache|cache-control|age'
+curl -sD - -o /dev/null "https://$CF_DOMAIN/halls/b-plate/hours?day=wed" | grep -iE 'HTTP/|x-cache|cache-control|age'
+```
+
+### 4. Manual Invalidation & Caching Notes
+
+- **Invalidating after an ad-hoc scrape:** A wildcard `/*` invalidation counts as **1 path** (1,000/month free):
+  ```bash
+  aws cloudfront create-invalidation --distribution-id "$CF_DIST_ID" --paths "/*"
+  ```
+- **00:00–00:05 PT window:** Because the scraper runs at `00:05` PT, a request between `00:00` and `00:05` PT will receive yesterday's data with a ~24-hour `Cache-Control` header. To prevent CloudFront from caching yesterday's menus all day, either run `create-invalidation --paths "/*"` after the daily scrape completes (grant `cloudfront:CreateInvalidation` to the scraper role) or cap `Cache-Control` `max-age` to `<= 300`s when S3's `LastModified` date (in PT) is before today.
+- **Dynamic `isOpen` field on `/halls` and `/halls/{hall_id}`:** Both endpoints compute `isOpen` at request time but currently use the default end-of-day `Cache-Control`. Behind CloudFront, `isOpen` will remain frozen at its first-request value until midnight unless you pass a shorter `cache_ttl` (e.g., `60`–`300`) on those handlers or compute `isOpen` client-side from `hours`.
 
 ---
 
@@ -336,7 +452,7 @@ curl -s "$API_BASE_URL/halls/b-plate/hours?day=wed" | jq
 curl -s "$API_BASE_URL/halls/cafe-1919/menu?meal=all_day" | jq
 
 # Verify EOD Cache-Control header on menu endpoints
-curl -sI "$API_BASE_URL/halls/b-plate" | grep -i cache-control
+curl -sD - -o /dev/null "$API_BASE_URL/halls/b-plate" | grep -i cache-control
 
 # Food trucks
 curl -s "$API_BASE_URL/trucks" | jq
@@ -347,7 +463,7 @@ curl -s "$API_BASE_URL/gyms/wooden/hours?day=mon" | jq
 
 # Live activity levels (11 dining halls + 3 gyms) & 60s Cache-Control
 curl -s "$API_BASE_URL/activity" | jq
-curl -sI "$API_BASE_URL/activity/b-plate" | grep -i cache-control
+curl -sD - -o /dev/null "$API_BASE_URL/activity/b-plate" | grep -i cache-control
 
 # Item lookup, search, and multi-item nutrition calculation
 curl -s "$API_BASE_URL/search?q=chicken" | jq '.count'

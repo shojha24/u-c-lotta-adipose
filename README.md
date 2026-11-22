@@ -1,7 +1,9 @@
 # U-C-Lotta-Adipose
 ## Dining Hall Menus/Activity, Gym Activity, and Meal Planning at UCLA!
 
-API accessible via `https://ddy58mflxj.execute-api.us-west-2.amazonaws.com/prod/`
+API accessible via:
+- **CloudFront (Recommended, edge-cached):** `https://d2mj3175lq761o.cloudfront.net/`
+- **API Gateway (Direct origin):** `https://ddy58mflxj.execute-api.us-west-2.amazonaws.com/prod/`
 
 ## Current Functionality (WE NOW HAVE [DOCS](https://u-c-lotta-adipose.readthedocs.io/en/main/index.html) FOR MORE INFO!)
 
@@ -32,6 +34,7 @@ API accessible via `https://ddy58mflxj.execute-api.us-west-2.amazonaws.com/prod/
 - **Caching Strategy & Latency Reduction (~185ms → ~2–3ms, >60x faster)**: Understanding which data updates once a day (menus, hours, nutrition, gyms) versus live (`/activity`) enabled an **end-of-day Pacific Time TTL** in-memory cache in `S3Service` alongside dynamic HTTP `Cache-Control` headers (`max-age` until midnight PT vs. `max-age=60` for `/activity`). Eliminating per-request S3 `HeadObject`/`GetObject` checks dropped warm request latency in CloudWatch from `~185ms` to `~2–3ms`.
 - **Picking the Right Storage Over Familiar Databases (S3 + Gzip vs. SQL / MongoDB / Firebase)**: Rather than reaching for SQL or a NoSQL database (MongoDB, Firebase RTDB) out of habit, I realized a once-daily, read-heavy snapshot fits **Amazon S3** much better—zero idle database cost, atomic updates, and trivial pairing with in-memory Lambda caching. Rewriting the full `dining-data.json` once a day has minimal overhead, especially after **gzipping** it down to ~398 KB.
 - **Aggregating Multi-Source Data & Cost-Safe Cloud Architecture**: Learned how to combine resilient HTML scraping (handling dynamic meal periods, stations, and holiday schedules) with external/AJAX APIs (`activity_ajax.php`, `nutrition_calc_ajax.php`, GoBoard), while protecting serverless endpoints with API Gateway stage throttling and CloudWatch monitoring.
+- **Amortizing Origin Costs with CloudFront Edge Caching**: Adding **Amazon CloudFront** in front of API Gateway turns the API's `Cache-Control` headers into zero-origin-hit edge caching—one request per path/query string per day (or per 60s for `/activity`) is amortized across all users at an edge POP with **0 API Gateway, 0 Lambda, and 0 S3 calls** on cache hits. Using a custom cache policy that includes query strings (instead of `CachingOptimized`, which strips them) keeps parameterized endpoints working while staying within CloudFront's Always Free tier (**$0/month** vs. ~$14.60/month minimum for API Gateway's built-in stage cache).
 
 ## Next Tasks (Todo)
 
