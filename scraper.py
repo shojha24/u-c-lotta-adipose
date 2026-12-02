@@ -5,6 +5,8 @@ except ImportError:
     boto3 = None
 from io import StringIO
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urljoin, urlparse, parse_qs
@@ -13,7 +15,9 @@ import gzip
 import json
 import os
 import re
-from typing import Dict, List, Optional, Any, Tuple
+from statistics import median
+import time
+from typing import Dict, List, Optional, Any, Tuple, Set
 import logging
 
 # Configure logging
@@ -98,12 +102,23 @@ class UCLADiningScraper:
         "Bruin Bowl": "bruin-bowl",
     }
 
-    def __init__(self, timeout: int = 15):
+    def __init__(self, timeout: int = 15, max_retries: int = 3, backoff_factor: float = 1.0):
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": "Mozilla/5.0"})
+        retry_strategy = Retry(
+            total=max_retries,
+            backoff_factor=backoff_factor,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["GET"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.current_soup: Optional[BeautifulSoup] = None
         self.dining_data = self._initialize_dining_data()
+        self.last_warnings: List[str] = []
 
     def _initialize_dining_data(self) -> Dict[str, Any]:
         """Initialize the main dining data structure."""
@@ -515,13 +530,86 @@ class UCLADiningScraper:
 
                 self.dining_data["trucks"][location_name][day_key] = day_schedule
 
+    @staticmethod
+    def _count_menu_items(day_menu: Optional[Dict[str, Any]]) -> int:
+        """Count total recipe references across all meals and stations for a single day."""
+        if not isinstance(day_menu, dict) or not day_menu.get("open"):
+            return 0
+        total = 0
+        for key, meal_data in day_menu.items():
+            if key == "open" or not isinstance(meal_data, dict):
+                continue
+            for item_ids in meal_data.values():
+                if isinstance(item_ids, list):
+                    total += len(item_ids)
+        return total
+
+    @staticmethod
+    def _is_valid_hall_page(soup: BeautifulSoup) -> bool:
+        """Verify the HTML looks like a real UCLA Dining hall page (not an error/WAF page)."""
+        return bool(
+            soup.find("div", class_="anchor-float")
+            or soup.find("div", class_="dining-hours-summary")
+            or soup.find("p", class_="dining-status")
+        )
+
+    def _get_hall_baseline_item_count(
+        self, hall: str, exclude_dates: Optional[Set[str]] = None
+    ) -> Optional[float]:
+        """Compute the median open-day item count for a hall from stored history."""
+        menu_map = self.dining_data.get("halls", {}).get(hall, {}).get("menu", {})
+        counts: List[int] = []
+        for d, day_menu in menu_map.items():
+            if exclude_dates and d in exclude_dates:
+                continue
+            c = self._count_menu_items(day_menu)
+            if c > 0:
+                counts.append(c)
+        if len(counts) < 3:
+            return None
+        return float(median(counts))
+
+    def _is_suspiciously_sparse(
+        self,
+        hall: str,
+        day_menu: Dict[str, Any],
+        baseline: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Check whether an open day's menu appears incomplete or partially published."""
+        if not day_menu.get("open"):
+            return False, ""
+
+        total = self._count_menu_items(day_menu)
+        if total == 0:
+            return True, "marked open with 0 items"
+
+        empty_meals = [
+            meal
+            for meal, stations in day_menu.items()
+            if meal != "open" and isinstance(stations, dict) and len(stations) == 0
+        ]
+        if empty_meals:
+            return True, f"empty meal period(s): {', '.join(empty_meals)} (total={total})"
+
+        if baseline is not None and baseline >= 10:
+            threshold = max(5, int(baseline * 0.25))
+            if total < threshold:
+                return (
+                    True,
+                    f"only {total} items vs historical median {baseline:.0f} (threshold {threshold})",
+                )
+
+        return False, ""
+
     def scrape_hall_menus(
         self,
         halls: Optional[List[str]] = None,
         dates: Optional[List[str]] = None,
         scrape_items: bool = True,
+        refresh_existing: bool = True,
+        min_success_ratio: float = 0.8,
     ) -> bool:
-        """Scrape menus for specified dining halls."""
+        """Scrape menus for specified dining halls, refreshing existing dates by default."""
         if halls is None:
             halls = list(self.HALL_KEYS)
 
@@ -533,24 +621,79 @@ class UCLADiningScraper:
             ]
 
         total_attempts = len(halls) * len(dates)
+        if total_attempts == 0:
+            return True
+
         success_count = 0
+        failed_fetches: List[Tuple[str, str]] = []
         for hall in halls:
             for date in dates:
-                if self._scrape_single_hall_menu(hall, date, scrape_items=scrape_items):
+                if self._scrape_single_hall_menu(
+                    hall,
+                    date,
+                    scrape_items=scrape_items,
+                    refresh_existing=refresh_existing,
+                ):
                     success_count += 1
+                else:
+                    failed_fetches.append((hall, date))
+
+        if failed_fetches:
+            logger.warning(
+                f"Failed to scrape {len(failed_fetches)}/{total_attempts} hall-date menus: "
+                f"{failed_fetches}"
+            )
+
+        self.validate_menu_data(halls=halls, dates=dates)
 
         logger.info(
             f"Successfully scraped {success_count}/{total_attempts} hall-date menus"
         )
-        return success_count > 0
+        return (success_count / total_attempts) >= min_success_ratio
+
+    def _fetch_and_parse_hall_menu(
+        self,
+        hall: str,
+        hall_url: str,
+        date: str,
+        scrape_items: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch a single hall-date page, validate it, and return the parsed day menu."""
+        response = self.session.get(f"{hall_url}/?date={date}", timeout=self.timeout)
+        response.raise_for_status()
+        html_text = response.text
+        hall_soup = BeautifulSoup(response.content, "lxml")
+
+        if not self._is_valid_hall_page(hall_soup):
+            logger.error(
+                f"Invalid/unexpected HTML page for {hall} ({date}); "
+                f"refusing to overwrite menu data"
+            )
+            return None
+
+        # Extract activity location_id from page JS if present
+        ajax_params = self._extract_ajax_params(html_text)
+        if ajax_params and ajax_params.get("location_id"):
+            self.dining_data["halls"][hall]["activity_location_id"] = str(
+                ajax_params["location_id"]
+            )
+
+        # Parse today's hours summary from the hall page as well
+        self._parse_hall_hours_summary(hall_soup, hall)
+
+        return self._parse_hall_menu_sections(
+            hall_soup, hall, date, scrape_items=scrape_items
+        )
 
     def _scrape_single_hall_menu(
         self,
         hall: str,
         date: Optional[str] = None,
         scrape_items: bool = True,
+        refresh_existing: bool = True,
+        retry_on_sparse: bool = True,
     ) -> bool:
-        """Scrape menu for a single dining hall and date."""
+        """Scrape (and safely refresh) menu for a single dining hall and date."""
         if date is None:
             date = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
 
@@ -563,33 +706,159 @@ class UCLADiningScraper:
                 "hours": {},
             }
 
+        self.dining_data["halls"][hall].setdefault("menu", {})
+        existing_menu = self.dining_data["halls"][hall]["menu"].get(date)
+
+        if existing_menu is not None and not refresh_existing:
+            logger.info(f"Menu for {hall} on {date} already exists; skipping")
+            return True
+
         hall_url = self.dining_data["halls"][hall]["link"].rstrip("/")
 
         try:
-            response = self.session.get(f"{hall_url}/?date={date}", timeout=self.timeout)
-            response.raise_for_status()
-            html_text = response.text
-            hall_soup = BeautifulSoup(response.content, "lxml")
-
-            # Extract activity location_id from page JS if present
-            ajax_params = self._extract_ajax_params(html_text)
-            if ajax_params and ajax_params.get("location_id"):
-                self.dining_data["halls"][hall]["activity_location_id"] = str(
-                    ajax_params["location_id"]
-                )
-
-            # Parse today's hours summary from the hall page as well
-            self._parse_hall_hours_summary(hall_soup, hall)
-
-            self._parse_hall_menu_sections(
-                hall_soup, hall, date, scrape_items=scrape_items
+            new_menu = self._fetch_and_parse_hall_menu(
+                hall, hall_url, date, scrape_items=scrape_items
             )
-            logger.info(f"Successfully scraped menu for {hall} ({date})")
+            if new_menu is None:
+                return False
+
+            existing_count = self._count_menu_items(existing_menu)
+            new_count = self._count_menu_items(new_menu)
+            baseline = self._get_hall_baseline_item_count(hall, exclude_dates={date})
+            sparse, sparse_reason = self._is_suspiciously_sparse(hall, new_menu, baseline)
+            severe_drop = (
+                existing_count >= 10
+                and new_menu.get("open")
+                and new_count < existing_count * 0.25
+            )
+            unexpected_close = existing_count > 0 and not new_menu.get("open")
+
+            # Retry once on suspiciously sparse results, severe regressions, or sudden closures
+            if retry_on_sparse and (sparse or severe_drop or unexpected_close):
+                reason = (
+                    sparse_reason
+                    if sparse
+                    else (
+                        f"item count dropped {existing_count} -> {new_count}"
+                        if severe_drop
+                        else f"previously had {existing_count} items, now appears closed"
+                    )
+                )
+                logger.warning(
+                    f"Suspicious scrape for {hall} ({date}): {reason}. Retrying once..."
+                )
+                time.sleep(2)
+                retry_menu = self._fetch_and_parse_hall_menu(
+                    hall, hall_url, date, scrape_items=scrape_items
+                )
+                if retry_menu is not None:
+                    retry_count = self._count_menu_items(retry_menu)
+                    if retry_count >= new_count:
+                        new_menu = retry_menu
+                        new_count = retry_count
+                        sparse, sparse_reason = self._is_suspiciously_sparse(
+                            hall, new_menu, baseline
+                        )
+                        severe_drop = (
+                            existing_count >= 10
+                            and new_menu.get("open")
+                            and new_count < existing_count * 0.25
+                        )
+                        unexpected_close = existing_count > 0 and not new_menu.get("open")
+
+            today_str = datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
+
+            # Regression guards when an existing menu is already stored for this date
+            if existing_menu is not None:
+                if date < today_str and new_count <= existing_count:
+                    logger.info(
+                        f"Keeping existing past menu for {hall} ({date}) "
+                        f"({existing_count} items >= {new_count} items)"
+                    )
+                    return True
+
+                if existing_count > 0 and new_menu.get("open") and new_count == 0:
+                    logger.warning(
+                        f"Refusing to overwrite {hall} ({date}) ({existing_count} items) "
+                        f"with empty open menu"
+                    )
+                    return True
+
+                if severe_drop:
+                    logger.warning(
+                        f"Refusing to overwrite {hall} ({date}) ({existing_count} items) "
+                        f"with severely degraded menu ({new_count} items)"
+                    )
+                    return True
+
+                if unexpected_close:
+                    logger.warning(
+                        f"{hall} ({date}) changed from open ({existing_count} items) "
+                        f"to closed after retry confirmation"
+                    )
+
+            self.dining_data["halls"][hall]["menu"][date] = new_menu
+            if existing_menu is not None and new_count != existing_count:
+                logger.info(
+                    f"Updated menu for {hall} ({date}): {existing_count} -> {new_count} items"
+                )
+            else:
+                logger.info(
+                    f"Successfully scraped menu for {hall} ({date}) ({new_count} items)"
+                )
             return True
 
         except requests.RequestException as e:
             logger.error(f"Error fetching menu for {hall} ({date}): {e}")
             return False
+
+    def validate_menu_data(
+        self,
+        halls: Optional[List[str]] = None,
+        dates: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Validate scraped menu completeness and item referential integrity."""
+        warnings: List[str] = []
+        items_dict = self.dining_data.get("items", {})
+        halls_dict = self.dining_data.get("halls", {})
+        target_halls = halls if halls is not None else list(halls_dict.keys())
+
+        for hall in target_halls:
+            hall_menu = halls_dict.get(hall, {}).get("menu", {})
+            baseline = self._get_hall_baseline_item_count(hall)
+            target_dates = dates if dates is not None else sorted(hall_menu.keys())
+
+            for day in target_dates:
+                day_menu = hall_menu.get(day)
+                if day_menu is None:
+                    warnings.append(f"{hall} ({day}): missing menu entry")
+                    continue
+
+                sparse, reason = self._is_suspiciously_sparse(hall, day_menu, baseline)
+                if sparse:
+                    warnings.append(f"{hall} ({day}): suspiciously sparse menu - {reason}")
+
+                # Check referential integrity against items dict
+                missing_ids: List[str] = []
+                for key, meal_data in day_menu.items():
+                    if key == "open" or not isinstance(meal_data, dict):
+                        continue
+                    for item_ids in meal_data.values():
+                        if isinstance(item_ids, list):
+                            for item_id in item_ids:
+                                if item_id not in items_dict:
+                                    missing_ids.append(item_id)
+                if missing_ids:
+                    unique_missing = sorted(set(missing_ids))
+                    warnings.append(
+                        f"{hall} ({day}): {len(unique_missing)} menu item(s) missing from items dict "
+                        f"(sample: {unique_missing[:5]})"
+                    )
+
+        self.last_warnings = warnings
+        for w in warnings:
+            logger.warning(f"[Validation] {w}")
+        return warnings
 
     def _parse_hall_hours_summary(self, soup: BeautifulSoup, hall: str) -> None:
         """Parse dynamic today's dining hours embedded on an individual hall page."""
@@ -620,24 +889,16 @@ class UCLADiningScraper:
         hall: str,
         day: str,
         scrape_items: bool = True,
-    ) -> None:
+    ) -> Dict[str, Any]:
         """Dynamically parse all meal periods and categories for a dining hall."""
-        if "menu" not in self.dining_data["halls"][hall]:
-            self.dining_data["halls"][hall]["menu"] = {}
-
-        if day in self.dining_data["halls"][hall]["menu"]:
-            logger.info(f"Menu for {hall} on {day} already exists")
-            return
-
         menu_anchors = soup.find_all("div", class_="anchor-float")
         if not menu_anchors:
             closed_today = soup.find("p", class_="dining-status")
             if closed_today:
                 logger.info(f"{hall} status on {day}: {closed_today.get_text(strip=True)}")
-            self.dining_data["halls"][hall]["menu"][day] = {"open": False}
-            return
+            return {"open": False}
 
-        self.dining_data["halls"][hall]["menu"][day] = {"open": True}
+        day_menu: Dict[str, Any] = {"open": True}
 
         for anchor in menu_anchors:
             wrapper = anchor.find_next_sibling("div")
@@ -649,7 +910,7 @@ class UCLADiningScraper:
             if not meal_type:
                 continue
 
-            self.dining_data["halls"][hall]["menu"][day][meal_type] = {}
+            day_menu[meal_type] = {}
 
             container = (
                 wrapper.find("div", class_="at-a-glance-menu__dining-location")
@@ -657,19 +918,19 @@ class UCLADiningScraper:
                 else anchor.find_next("div", class_="at-a-glance-menu__dining-location")
             )
             if container:
-                self._parse_menu_container(
-                    container, hall, day, meal_type, scrape_items=scrape_items
+                day_menu[meal_type] = self._parse_menu_container(
+                    container, scrape_items=scrape_items
                 )
+
+        return day_menu
 
     def _parse_menu_container(
         self,
         container: BeautifulSoup,
-        hall: str,
-        day: str,
-        meal_type: str,
         scrape_items: bool = True,
-    ) -> None:
+    ) -> Dict[str, List[str]]:
         """Parse all station/category sections inside a meal period container."""
+        stations_menu: Dict[str, List[str]] = {}
         stations = container.find_all("div", class_="meal-station")
         if not stations:
             # Fallback for older/alternate markup without meal-station class
@@ -707,9 +968,9 @@ class UCLADiningScraper:
                     self.dining_data["items"][item_id] = card_meta
 
             if item_ids:
-                self.dining_data["halls"][hall]["menu"][day][meal_type][
-                    station_name
-                ] = item_ids
+                stations_menu[station_name] = item_ids
+
+        return stations_menu
 
     @staticmethod
     def _parse_recipe_card_metadata(card: BeautifulSoup) -> Dict[str, Any]:
@@ -1148,6 +1409,8 @@ def lambda_handler(event: Optional[Dict[str, Any]] = None, context: Any = None) 
         "halls": len(scraper.dining_data.get("halls", {})),
         "items": len(scraper.dining_data.get("items", {})),
         "gyms": len(scraper.dining_data.get("gyms", {})),
+        "warning_count": len(scraper.last_warnings),
+        "warnings": scraper.last_warnings,
         "last_updated": scraper.dining_data.get("last_updated"),
     }
 
