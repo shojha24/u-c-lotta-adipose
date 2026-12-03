@@ -88,11 +88,24 @@ class S3Service:
 
             self.cache = data
             self.cache_timestamp = s3_last_modified
-            self.cache_expires_at = _next_end_of_day_pacific(now_pt)
-
-            logger.info(
-                f"Cached dining data from S3 until {self.cache_expires_at.isoformat()}."
+            ts_aware = (
+                s3_last_modified
+                if s3_last_modified.tzinfo is not None
+                else s3_last_modified.replace(tzinfo=timezone.utc)
             )
+            if ts_aware.astimezone(PACIFIC_TZ).date() < now_pt.date():
+                # Cold start after midnight PT before the daily scraper finishes:
+                # re-check S3 shortly instead of pinning yesterday's file until EOD.
+                self.cache_expires_at = now_pt + timedelta(seconds=STALE_RETRY_SECONDS)
+                logger.info(
+                    f"S3 data is from a previous PT day ({ts_aware.isoformat()}); "
+                    f"caching briefly until {self.cache_expires_at.isoformat()}."
+                )
+            else:
+                self.cache_expires_at = _next_end_of_day_pacific(now_pt)
+                logger.info(
+                    f"Cached dining data from S3 until {self.cache_expires_at.isoformat()}."
+                )
             return data, s3_last_modified
 
         except Exception as e:

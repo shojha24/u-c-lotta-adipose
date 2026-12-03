@@ -194,6 +194,7 @@ class UCLADiningScraper:
         dining_key: str = DEFAULT_DATA_FILE,
         rest_api_id: Optional[str] = None,
         stage_name: Optional[str] = None,
+        cloudfront_distribution_id: Optional[str] = None,
         compress: bool = True,
     ) -> bool:
         """Save data to S3 using boto3 (gzip-compressed by default)."""
@@ -227,6 +228,28 @@ class UCLADiningScraper:
                 api_client = boto3.client("apigateway")
                 api_client.flush_stage_cache(restApiId=api_id, stageName=stage)
                 logger.info("API Gateway cache cleared successfully")
+
+            # Invalidate CloudFront edge cache if distribution ID is configured
+            cf_dist_id = cloudfront_distribution_id or os.environ.get(
+                "CLOUDFRONT_DISTRIBUTION_ID", ""
+            )
+            if cf_dist_id:
+                try:
+                    cf_client = boto3.client("cloudfront")
+                    cf_client.create_invalidation(
+                        DistributionId=cf_dist_id,
+                        InvalidationBatch={
+                            "Paths": {"Quantity": 1, "Items": ["/*"]},
+                            "CallerReference": f"scraper-{int(time.time())}",
+                        },
+                    )
+                    logger.info(
+                        f"CloudFront invalidation triggered for distribution {cf_dist_id}"
+                    )
+                except Exception as cf_err:
+                    logger.warning(
+                        f"Failed to invalidate CloudFront distribution {cf_dist_id}: {cf_err}"
+                    )
 
             return True
 
